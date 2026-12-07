@@ -11,7 +11,7 @@
 // The output folder is wiped first, so a stale file can never leak into
 // a submission.
 
-import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -35,15 +35,44 @@ function pickDestination(): string {
 }
 
 function stageInputs(destination: string): void {
-  rmSync(destination, { recursive: true, force: true });
+  // Clear only the entries INSIDE the destination, never the destination
+  // itself: the grader hands us /output as a mount point owned by root,
+  // and removing /output itself fails with EACCES (exit 1). The folder
+  // starts empty in the grader, so this is a no-op there; locally it
+  // still wipes stale files so nothing leaks into a submission.
   mkdirSync(destination, { recursive: true });
+  for (const entry of readdirSync(destination)) {
+    rmSync(resolve(destination, entry), { recursive: true, force: true });
+  }
   for (const folder of ['game', 'screenshots']) {
     cpSync(resolve(repoRoot, folder), resolve(destination, folder), { recursive: true });
   }
+  // The grader reads /output as another user: every file must be 0644
+  // and every directory 0755. Copies inherit the repo's modes (0444 in
+  // the grader's read-only /bot), which are world-readable, but make the
+  // modes explicit so no private-temp or umask quirk can close a file.
+  // Never chmod the destination itself: in the grader it is a mount
+  // owned by root, and chmod on it fails with EPERM.
+  const fixModes = (dir: string): void => {
+    for (const entry of readdirSync(dir)) {
+      const p = resolve(dir, entry);
+      if (statSync(p).isDirectory()) {
+        chmodSync(p, 0o755);
+        fixModes(p);
+      } else {
+        chmodSync(p, 0o644);
+      }
+    }
+  };
+  fixModes(destination);
 }
 
 const destination = pickDestination();
 stageInputs(destination);
 const dossierBytes = buildDossier(destination, dossierCaps);
-writeFileSync(resolve(destination, 'dossier.json'), dossierBytes);
+const dossierPath = resolve(destination, 'dossier.json');
+writeFileSync(dossierPath, dossierBytes, { mode: 0o644 });
+// writeFileSync's mode is still masked by the umask (0640 under 027),
+// and the grader reads /output as another user: force 0644.
+chmodSync(dossierPath, 0o644);
 console.log(`dossier.json written to ${destination} (${dossierBytes.length} bytes)`);
